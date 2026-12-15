@@ -114,7 +114,7 @@ bool smc_config_validate(const smc_config_t *cfg) {
     if (cfg->strike_threshold == 0 || cfg->release_threshold >= cfg->strike_threshold) return false;
     if (cfg->dynamic_range == 0) return false;
     if (cfg->scan_window_ms == 0 || cfg->scan_window_ms > 20) return false;
-    if (cfg->led_mode > SMC_LED_MODE_HOST) return false;
+    if (cfg->led_mode > SMC_LED_MODE_LOOPY_DARK) return false;
     if (cfg->scale.root_note > 11 || cfg->scale.scale_type >= SCALE_COUNT) return false;
 
     for (uint8_t b = 0; b < SMC_CONFIG_BANKS; b++) {

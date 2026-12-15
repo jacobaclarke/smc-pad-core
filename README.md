@@ -1,5 +1,7 @@
 # SMC-Pad Core — Clean-Slate Open Firmware
 
+**This fork:** [Loopy Pro clip lighting and color editing on Bank A](docs/LOOPY.md).
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Build & Test](https://img.shields.io/badge/Host%20Tests-Passing-brightgreen.svg)]()
 [![Target: JieLi BR25](https://img.shields.io/badge/SoC-JieLi%20AC6966C%20(pi32v2)-blue.svg)]()

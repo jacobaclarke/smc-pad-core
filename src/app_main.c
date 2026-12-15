@@ -20,6 +20,7 @@
 #include "matrix.h"
 #include "pad_adc.h"
 #include "midi_dispatcher.h"
+#include "loopy.h"
 #include "rgb_led.h"
 #include "smc_config.h"
 #include "sysex_protocol.h"
@@ -108,6 +109,14 @@ static smc_encoder_state_t   g_encoder_engine;
 static smc_midi_dispatcher_t g_midi_engine;
 static smc_config_t          g_config;
 static smc_sysex_engine_t    g_sysex_engine;
+static smc_midi_rx_t         g_ble_rx;
+static smc_sysex_engine_t    g_ble_sysex;
+static smc_loopy_t           g_loopy;
+static bool                  g_loopy_dirty;
+/* Pair physical launch presses/releases even across bank, modifier and map changes. */
+static uint16_t              g_launch_down, g_retired_presses;
+static bool                  g_was_loopy_page;
+static smc_pad_config_t      g_launch_key[SMC_NUM_PADS];
 static smc_ble_midi_t        g_ble_engine;
 
 static volatile uint32_t     g_system_ticks = 0;
@@ -411,8 +420,70 @@ static void hal_send_sysex_packet(const uint8_t *data, size_t len) {
 static uint32_t get_pad_idle_color(uint8_t p);
 static void restore_bank_leds(void);
 
+static bool loopy_page(void) {
+    return g_pad_bank == 0 && smc_loopy_enabled(&g_config);
+}
+
+/* End any held/latched instrument notes before their bank becomes clip launchers. */
+static void update_loopy_boundary(void) {
+    bool now = loopy_page();
+    if (now && !g_was_loopy_page) {
+        g_retired_presses |= g_held_pads_mask;
+        for (uint8_t p = 0; p < SMC_NUM_PADS; ++p)
+            smc_midi_release_active(&g_midi_engine, p);
+        g_held_pads_mask = g_latched_pads_mask = 0;
+        g_repeat_gate_active = false;
+        g_repeat_cycle_start_ms = g_last_repeat_clock_tick = 0;
+    }
+    g_was_loopy_page = now;
+}
+
+static void paint_loopy_page(void) {
+    for (uint8_t p = 0; p < SMC_NUM_PADS; p++) {
+        uint32_t rgb = smc_loopy_color(&g_loopy, &g_config, p);
+#ifndef SMC_HOST_TEST
+        smcpad_rgb_set(p, rgb);
+#else
+        smc_rgb_led_set_pad(p, rgb);
+#endif
+    }
+#ifndef SMC_HOST_TEST
+    smcpad_rgb_show();
+#else
+    smc_rgb_led_show();
+#endif
+    g_loopy_dirty = false;
+}
+
+#ifndef SMC_HOST_TEST
+static void local_pad_light(uint8_t p, uint32_t rgb) {
+    if (!loopy_page()) smcpad_rgb_set(p, rgb);
+}
+
+static void advance_knob_bank(void) {
+    g_encoder_bank = (uint8_t)((g_encoder_bank + 1u) & 3u);
+    smc_config_set_encoder_bank(g_encoder_bank);
+    smc_encoder_set_bank(&g_encoder_engine, g_encoder_bank);
+    smcpad_led_set(SMCPAD_BTN_KNOB_BANK, g_encoder_bank != 0);
+}
+
+static void launch_note(smc_pad_config_t k, bool down, uint8_t vel) {
+    smc_midi_raw_msg_t msg = { .bytes = {(uint8_t)((down ? 0x90 : 0x80) | k.midi_channel), k.note_number, vel}, .len = 3 };
+    smc_midi_send_raw(&g_midi_engine, &msg);
+}
+#endif
+
+static void hal_host_cc_feedback(uint8_t ch, uint8_t cc, uint8_t value, void *ctx) {
+    (void)ctx;
+    if (smc_loopy_enabled(&g_config) && smc_loopy_cc(&g_loopy, ch, cc, value)) g_loopy_dirty = true;
+}
+
 static void app_sysex_config_changed(uint8_t cmd, void *ctx) {
     (void)ctx;
+    update_loopy_boundary();
+    if (cmd == SMC_CMD_FACTORY_RESET || (cmd == SMC_CMD_SET_RGB_CFG && !smc_loopy_enabled(&g_config))) {
+        g_loopy.play = g_loopy.content = g_loopy.record = g_loopy.overdub = 0;
+    }
     if (cmd == SMC_CMD_SET_SCALE_CFG || cmd == SMC_CMD_SET_RGB_CFG || cmd == SMC_CMD_FACTORY_RESET) {
         if (!g_midi_engine.shift_active && !g_note_repeat_cfg_mode) {
             restore_bank_leds();
@@ -421,8 +492,14 @@ static void app_sysex_config_changed(uint8_t cmd, void *ctx) {
 }
 
 static void hal_host_note_feedback(uint8_t ch, uint8_t note, uint8_t vel, void *ctx) {
-    (void)ch;
     (void)ctx;
+    if (smc_loopy_enabled(&g_config)) {
+        if (smc_loopy_note(&g_loopy, &g_midi_engine, ch, note, vel)) {
+            g_loopy_dirty = true;
+            return;
+        }
+        if (loopy_page()) return;
+    }
     uint8_t bank = smc_config_get_pad_bank();
     const smc_bank_palette_t *pal = smc_rgb_led_get_bank_palette(bank);
     bool updated = false;
@@ -453,8 +530,7 @@ static void hal_host_note_feedback(uint8_t ch, uint8_t note, uint8_t vel, void *
 }
 
 static void hal_host_sysex_feed(uint8_t b, void *ctx) {
-    (void)ctx;
-    smc_sysex_feed_byte(&g_sysex_engine, b);
+    smc_sysex_feed_byte(ctx, b);
 }
 
 /* ========================================================================= */
@@ -474,6 +550,7 @@ static uint32_t get_pad_idle_color(uint8_t p) {
 }
 
 static void restore_bank_leds(void) {
+    if (loopy_page()) { paint_loopy_page(); return; }
     if (g_config.scale.enabled) {
         uint8_t notes[SMC_NUM_PADS];
         uint8_t base = g_config.pads[g_pad_bank][0].note;
@@ -563,6 +640,9 @@ void setup(void) {
     smc_sysex_init(&g_sysex_engine, &g_config, hal_send_sysex_packet);
     smc_sysex_set_change_callback(&g_sysex_engine, app_sysex_config_changed, NULL);
 
+    smc_sysex_init(&g_ble_sysex, &g_config, hal_send_sysex_packet);
+    smc_sysex_set_change_callback(&g_ble_sysex, app_sysex_config_changed, NULL);
+
     /* 3. Initialize BLE-MIDI Engine & Radio Peripheral */
     smc_ble_midi_init(&g_ble_engine, hal_ble_raw_send);
 #ifndef SMC_HOST_TEST
@@ -587,7 +667,8 @@ void setup(void) {
     smc_midi_set_ble_sink(&g_midi_engine, hal_send_ble_packet);
     smc_midi_set_uart_sink(&g_midi_engine, hal_send_uart_midi);
     smc_midi_set_clock_callback(&g_midi_engine, app_midi_clock_cb, NULL);
-    smc_midi_set_host_callbacks(&g_midi_engine, hal_host_note_feedback, hal_host_sysex_feed, NULL);
+    smc_midi_set_host_callbacks(&g_midi_engine, hal_host_note_feedback, hal_host_sysex_feed, &g_sysex_engine);
+    g_midi_engine.host_cc_cb = hal_host_cc_feedback;
 
     /* 5. Startup Boot Animation */
 #ifndef SMC_HOST_TEST
@@ -597,6 +678,7 @@ void setup(void) {
     smc_rgb_led_boot_animation(smc_rgb_led_set_pad, smc_rgb_led_show, NULL);
 #endif
 
+    update_loopy_boundary();
     /* 6. Set Initial Resting Pad Colors from Bank Palette */
     restore_bank_leds();
 }
@@ -627,12 +709,12 @@ void loop(void) {
         uint8_t b = g_ble_rx_fifo.buffer[g_ble_rx_fifo.head];
         __asm__ __volatile__("" ::: "memory");
         g_ble_rx_fifo.head = (g_ble_rx_fifo.head + 1u) & (SMC_BLE_RX_BUF_SIZE - 1u);
-        smc_midi_rx_feed_byte(&g_midi_engine, b);
+        smc_midi_rx_stream(&g_midi_engine, &g_ble_rx, b, hal_host_sysex_feed, &g_ble_sysex);
     }
 
     /* 2. Process Note Repeat rhythmic pulses (Gated duty cycle to prevent polyphony overload) */
     uint16_t active_repeat_mask = g_held_pads_mask | g_latched_pads_mask;
-    if (g_note_repeat_enabled && active_repeat_mask > 0 && !g_note_repeat_cfg_mode) {
+    if (!loopy_page() && g_note_repeat_enabled && active_repeat_mask > 0 && !g_note_repeat_cfg_mode) {
         uint32_t now = app_get_millis();
         uint16_t step_period_ms = g_repeat_current_period_ms;
         if (g_repeat_sync_enabled) {
@@ -675,7 +757,7 @@ void loop(void) {
                         .timestamp = now
                     };
                     smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev_on);
-                    smcpad_rgb_set(p, smc_rgb_led_get_bank_palette(g_pad_bank)->hit_color);
+                    local_pad_light(p, smc_rgb_led_get_bank_palette(g_pad_bank)->hit_color);
                 }
             }
             smcpad_rgb_show();
@@ -694,7 +776,7 @@ void loop(void) {
                             .timestamp = now
                         };
                         smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev_off);
-                        smcpad_rgb_set(p, get_pad_idle_color(p));
+                        local_pad_light(p, get_pad_idle_color(p));
                     }
                 }
                 smcpad_rgb_show();
@@ -710,6 +792,11 @@ void loop(void) {
         smc_event_t ev;
         switch (hw_ev.type) {
         case 1: /* SMCPAD_EV_PAD_ON (Pad Strike) */
+            if (hw_ev.index >= SMC_NUM_PADS) break;
+            /* Only an edge after release can begin another gesture. A fresh strike
+             * also retires a stale flag left by an already-released repeat latch. */
+            g_retired_presses &= (uint16_t)~(1u << hw_ev.index);
+            if ((g_loopy.edit_down | g_launch_down) & (1u << hw_ev.index)) break;
             /* If in Note Repeat Configuration Mode: */
             if (g_note_repeat_cfg_mode) {
                 if (hw_ev.index < 8) {
@@ -760,6 +847,7 @@ void loop(void) {
                     g_preset_idx = hw_ev.index % 4;
                     g_pad_bank = (hw_ev.index >= 4) ? 1 : 0;
                     smc_config_set_pad_bank(g_pad_bank);
+                    update_loopy_boundary();
                     smcpad_led_set(1, g_pad_bank);
                     refresh_shift_status_view();
                 } else if (hw_ev.index >= 8 && hw_ev.index <= 11) {
@@ -803,6 +891,20 @@ void loop(void) {
                 break;
             }
 
+            if (loopy_page()) {
+                uint16_t bit = (uint16_t)(1u << hw_ev.index);
+                if (smc_loopy_edit_down(&g_loopy, &g_config, hw_ev.index)) {
+                    g_loopy_dirty = true;
+                } else {
+                    smc_pad_config_t k = smc_midi_pad_key(&g_midi_engine, 0, hw_ev.index);
+                    g_launch_key[hw_ev.index] = k;
+                    g_launch_down |= bit;
+                    uint8_t v = smc_calculate_velocity((uint8_t)hw_ev.value, 1, 127, g_config.velocity_curve);
+                    launch_note(k, true, v ? v : 1);
+                }
+                break; /* looper keys are always momentary, no repeat/latch/chords */
+            }
+
             /* Normal Pad Strike */
             /* Calculate velocity shaping if applicable */
             uint8_t vel = (uint8_t)hw_ev.value;
@@ -824,7 +926,7 @@ void loop(void) {
                         ev.value = 0;
                         ev.timestamp = app_get_millis();
                         smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev);
-                        smcpad_rgb_set(hw_ev.index, get_pad_idle_color(hw_ev.index));
+                        local_pad_light(hw_ev.index, get_pad_idle_color(hw_ev.index));
                         smcpad_rgb_show();
                     } else {
                         g_latched_pads_mask |= (uint16_t)(1u << hw_ev.index);
@@ -843,13 +945,24 @@ void loop(void) {
                 ev.index = hw_ev.index;
                 ev.value = vel;
                 ev.timestamp = app_get_millis();
-                smcpad_rgb_set(ev.index, smc_rgb_led_get_bank_palette(g_pad_bank)->hit_color);
+                local_pad_light(ev.index, smc_rgb_led_get_bank_palette(g_pad_bank)->hit_color);
                 smcpad_rgb_show();
                 smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev);
             }
             break;
 
         case 2: /* SMCPAD_EV_PAD_OFF (Pad Release) */
+            if (hw_ev.index >= SMC_NUM_PADS) break;
+            if (g_retired_presses & (1u << hw_ev.index)) {
+                g_retired_presses &= (uint16_t)~(1u << hw_ev.index);
+                break;
+            }
+            if (smc_loopy_edit_up(&g_loopy, hw_ev.index)) { g_loopy_dirty = true; break; }
+            if (g_launch_down & (1u << hw_ev.index)) {
+                g_launch_down &= (uint16_t)~(1u << hw_ev.index);
+                launch_note(g_launch_key[hw_ev.index], false, 0);
+                break;
+            }
             g_held_pads_mask &= (uint16_t)~(1u << hw_ev.index);
 
             if (g_note_repeat_cfg_mode) {
@@ -877,7 +990,7 @@ void loop(void) {
                 ev.value = 0;
                 ev.timestamp = app_get_millis();
                 smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev);
-                smcpad_rgb_set(ev.index, get_pad_idle_color(ev.index));
+                local_pad_light(ev.index, get_pad_idle_color(ev.index));
                 smcpad_rgb_show();
 
                 uint16_t active_mask = g_held_pads_mask | g_latched_pads_mask;
@@ -891,7 +1004,7 @@ void loop(void) {
                 ev.index = hw_ev.index;
                 ev.value = 0;
                 ev.timestamp = app_get_millis();
-                smcpad_rgb_set(ev.index, get_pad_idle_color(ev.index));
+                local_pad_light(ev.index, get_pad_idle_color(ev.index));
                 smcpad_rgb_show();
                 smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev);
             }
@@ -1034,7 +1147,7 @@ void loop(void) {
                                     .timestamp = app_get_millis()
                                 };
                                 smc_midi_process_event(&g_midi_engine, &g_encoder_engine, &ev_off);
-                                smcpad_rgb_set(p, get_pad_idle_color(p));
+                                local_pad_light(p, get_pad_idle_color(p));
                             }
                         }
                         smcpad_rgb_show();
@@ -1068,13 +1181,14 @@ void loop(void) {
             } else if (hw_ev.index == SMCPAD_BTN_PAD_BANK) {
                 g_pad_bank = (uint8_t)((g_pad_bank + 1u) & 0x03u);
                 smc_config_set_pad_bank(g_pad_bank);
+                update_loopy_boundary();
                 restore_bank_leds();
                 smcpad_led_set(SMCPAD_BTN_PAD_BANK, g_pad_bank != 0);
             } else if (hw_ev.index == SMCPAD_BTN_KNOB_BANK) {
-                g_encoder_bank = (uint8_t)((g_encoder_bank + 1u) & 0x03u);
-                smc_config_set_encoder_bank(g_encoder_bank);
-                smc_encoder_set_bank(&g_encoder_engine, g_encoder_bank);
-                smcpad_led_set(SMCPAD_BTN_KNOB_BANK, g_encoder_bank != 0);
+                if (loopy_page() && !g_midi_engine.shift_active) {
+                    g_loopy.knob_down = true;
+                    g_loopy.knob_used = false;
+                } else advance_knob_bank();
             } else if (hw_ev.index == SMCPAD_BTN_LEFT_ARROW) {
                 smcpad_led_set(SMCPAD_BTN_LEFT_ARROW, 1);
                 if (g_preset_idx == 1 && !g_midi_engine.shift_active) {
@@ -1111,7 +1225,11 @@ void loop(void) {
             break;
 
         case 4: /* SMCPAD_EV_BUTTON_UP */
-            if (hw_ev.index == SMCPAD_BTN_SHIFT) {
+            if (hw_ev.index == SMCPAD_BTN_KNOB_BANK && g_loopy.knob_down) {
+                if (!g_loopy.knob_used) advance_knob_bank();
+                g_loopy.knob_down = false;
+                g_loopy_dirty = true;
+            } else if (hw_ev.index == SMCPAD_BTN_SHIFT) {
                 g_midi_engine.shift_active = false;
                 smcpad_led_set(SMCPAD_BTN_SHIFT, 0);
                 if (g_note_repeat_cfg_mode) {
@@ -1151,6 +1269,9 @@ void loop(void) {
             break;
         }
     }
+
+    if (g_loopy_dirty && loopy_page() && !g_midi_engine.shift_active && !g_note_repeat_cfg_mode)
+        paint_loopy_page();
 
     /* 4. Update Bluetooth Status LED */
     if (!g_ble_enabled) {

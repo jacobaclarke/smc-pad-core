@@ -26,6 +26,8 @@ extern "C" {
 
 #define SMC_LED_MODE_LOCAL      0
 #define SMC_LED_MODE_HOST       1
+#define SMC_LED_MODE_LOOPY      2
+#define SMC_LED_MODE_LOOPY_DARK 3
 
 typedef struct {
     uint8_t note;            /* MIDI Note Number (0..127) */
@@ -43,7 +45,7 @@ typedef struct {
     uint8_t min_val;         /* Clamp min (default 0) */
     uint8_t max_val;         /* Clamp max (default 127) */
     uint8_t mode;            /* 0 = Absolute, 1 = Rel Signed Bit, 2 = Rel 2's Comp, 3 = Rel Bin Offset */
-    uint8_t reserved[2];
+    uint8_t loopy_hues[2]; /* Previously reserved v1 bytes. Bank A encoder e: pads 2e, 2e+1. */
 } smc_encoder_cfg_t;
 
 typedef enum {

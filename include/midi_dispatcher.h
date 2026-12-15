@@ -33,6 +33,14 @@ typedef void (*smc_midi_sysex_byte_cb)(uint8_t byte, void *ctx);
 typedef void (*smc_midi_clock_cb)(uint8_t msg_type, void *ctx);
 
 typedef struct {
+    uint8_t                 rx_running_status;
+    uint8_t                 rx_expected_len;
+    uint8_t                 rx_idx;
+    uint8_t                 rx_bytes[3];
+    bool                    rx_in_sysex;
+} smc_midi_rx_t;
+
+typedef struct {
     /* Legacy fallback per-pad mapping */
     smc_pad_config_t pad_configs[SMC_NUM_PADS];
 
@@ -67,17 +75,22 @@ typedef struct {
     void (*send_uart_msg)(const smc_midi_raw_msg_t *msg);     /* Physical 3.5mm TRS / UART1 */
 
     /* Incoming MIDI Stream Parsing State */
-    uint8_t                 rx_running_status;
-    uint8_t                 rx_expected_len;
-    uint8_t                 rx_idx;
-    uint8_t                 rx_bytes[3];
-    bool                    rx_in_sysex;
+    smc_midi_rx_t           rx;
+    smc_midi_host_note_cb   host_cc_cb; /* channel, CC, value */
     smc_midi_host_note_cb   host_note_cb;
     smc_midi_sysex_byte_cb  sysex_cb;
     smc_midi_clock_cb       clock_cb;
     void                   *host_cb_ctx;
     void                   *clock_cb_ctx;
 } smc_midi_dispatcher_t;
+
+/* Resolve the root actually transmitted for a pad in a particular bank. */
+smc_pad_config_t smc_midi_pad_key(const smc_midi_dispatcher_t *d, uint8_t bank, uint8_t pad);
+/* Release a previously transmitted performance note/chord, independent of the current bank. */
+void smc_midi_release_active(smc_midi_dispatcher_t *d, uint8_t pad);
+/* Use one parser and one SysEx context per independent input stream. */
+void smc_midi_rx_stream(smc_midi_dispatcher_t *d, smc_midi_rx_t *rx, uint8_t byte,
+                        smc_midi_sysex_byte_cb sysex, void *sysex_ctx);
 
 /**
  * @brief Initialize MIDI dispatcher with default GM Drum map.

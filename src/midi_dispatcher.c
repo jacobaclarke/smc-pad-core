@@ -195,6 +195,26 @@ static void release_pad_sounding_notes(smc_midi_dispatcher_t *dispatcher, uint8_
     dispatcher->active_pads_mask &= (uint16_t)~(1u << pad_idx);
 }
 
+void smc_midi_release_active(smc_midi_dispatcher_t *d, uint8_t pad) {
+    if (smc_midi_is_pad_active(d, pad)) release_pad_sounding_notes(d, pad);
+}
+
+smc_pad_config_t smc_midi_pad_key(const smc_midi_dispatcher_t *d, uint8_t bank, uint8_t pad) {
+    smc_pad_config_t key = {0, 0};
+    if (!d || bank >= SMC_CONFIG_BANKS || pad >= SMC_NUM_PADS) return key;
+    key = d->pad_configs[pad];
+    if (d->config) {
+        const smc_pad_cfg_t *p = &d->config->pads[bank][pad];
+        key.midi_channel = p->channel;
+        key.note_number = d->config->scale.enabled
+            ? smc_scale_get_pad_note(&d->config->scale, pad, d->config->pads[bank][0].note) : p->note;
+    }
+    int n = (int)key.note_number + d->octave_offset + d->semitone_offset;
+    key.note_number = (uint8_t)(n < 0 ? 0 : n > 127 ? 127 : n);
+    if (d->channel_override >= 0) key.midi_channel = (uint8_t)d->channel_override;
+    return key;
+}
+
 void smc_midi_process_event(smc_midi_dispatcher_t *dispatcher,
                            smc_encoder_state_t *encoder_state,
                            const smc_event_t *event) {
@@ -206,8 +226,6 @@ void smc_midi_process_event(smc_midi_dispatcher_t *dispatcher,
         case EVENT_PAD_STRIKE:
             if (event->index < SMC_NUM_PADS) {
                 uint8_t pad_idx = event->index;
-                uint8_t ch = 0;
-                uint8_t note = 36 + pad_idx;
                 const smc_pad_cfg_t *p_cfg = dispatcher->config
                     ? smc_config_get_active_pad(dispatcher->config, pad_idx)
                     : NULL;
@@ -218,34 +236,8 @@ void smc_midi_process_event(smc_midi_dispatcher_t *dispatcher,
                     break;
                 }
 
-                if (p_cfg) {
-                    ch = p_cfg->channel & 0x0Fu;
-                    note = p_cfg->note;
-                    if (dispatcher->config->scale.enabled) {
-                        uint8_t base = 36;
-                        const smc_pad_cfg_t *p0_cfg = smc_config_get_active_pad(dispatcher->config, 0);
-                        if (p0_cfg) {
-                            base = p0_cfg->note;
-                        }
-                        note = smc_scale_get_pad_note(&dispatcher->config->scale, pad_idx, base);
-                    }
-                } else {
-                    ch = dispatcher->pad_configs[pad_idx].midi_channel & 0x0Fu;
-                    note = dispatcher->pad_configs[pad_idx].note_number;
-                }
-
-                uint8_t vel = (uint8_t)event->value;
-
-                /* Apply octave and semitone transposition */
-                int16_t transposed = (int16_t)note + dispatcher->octave_offset + dispatcher->semitone_offset;
-                if (transposed < 0) transposed = 0;
-                if (transposed > 127) transposed = 127;
-                note = (uint8_t)transposed;
-
-                /* Apply channel override if configured */
-                if (dispatcher->channel_override >= 0) {
-                    ch = (uint8_t)(dispatcher->channel_override & 0x0Fu);
-                }
+                smc_pad_config_t key = smc_midi_pad_key(dispatcher, smc_config_get_pad_bank(), pad_idx);
+                uint8_t ch = key.midi_channel, note = key.note_number, vel = (uint8_t)event->value;
 
                 /* Multi-note chord evaluation */
                 uint8_t chord_cnt = 1;
@@ -461,8 +453,9 @@ bool smc_midi_is_pad_active(const smc_midi_dispatcher_t *dispatcher, uint8_t pad
     return (dispatcher->active_pads_mask & (1u << pad_idx)) != 0;
 }
 
-void smc_midi_rx_feed_byte(smc_midi_dispatcher_t *dispatcher, uint8_t byte) {
-    if (!dispatcher) return;
+void smc_midi_rx_stream(smc_midi_dispatcher_t *dispatcher, smc_midi_rx_t *rx, uint8_t byte,
+                        smc_midi_sysex_byte_cb sysex, void *sysex_ctx) {
+    if (!dispatcher || !rx) return;
 
     /* Real-time messages (0xF8..0xFF) pass immediately */
     if (byte >= 0xF8u) {
@@ -474,25 +467,26 @@ void smc_midi_rx_feed_byte(smc_midi_dispatcher_t *dispatcher, uint8_t byte) {
 
     /* SysEx start */
     if (byte == 0xF0u) {
-        dispatcher->rx_in_sysex = true;
-        if (dispatcher->sysex_cb) {
-            dispatcher->sysex_cb(byte, dispatcher->host_cb_ctx);
+        rx->rx_running_status = rx->rx_idx = rx->rx_expected_len = 0;
+        rx->rx_in_sysex = true;
+        if (sysex) {
+            sysex(byte, sysex_ctx);
         }
         return;
     }
 
     /* Inside SysEx stream */
-    if (dispatcher->rx_in_sysex) {
-        if (dispatcher->sysex_cb) {
-            dispatcher->sysex_cb(byte, dispatcher->host_cb_ctx);
+    if (rx->rx_in_sysex) {
+        if (sysex) {
+            sysex(byte, sysex_ctx);
         }
         if (byte == 0xF7u) {
-            dispatcher->rx_in_sysex = false;
+            rx->rx_in_sysex = false;
             return;
         }
         if (byte & 0x80u) {
             /* Non-0xF7 status byte aborts SysEx; fall through to parse it */
-            dispatcher->rx_in_sysex = false;
+            rx->rx_in_sysex = false;
         } else {
             return;
         }
@@ -500,48 +494,55 @@ void smc_midi_rx_feed_byte(smc_midi_dispatcher_t *dispatcher, uint8_t byte) {
 
     /* System Common messages (0xF1..0xF6) clear running status per MIDI 1.0 */
     if (byte >= 0xF1u && byte <= 0xF6u) {
-        dispatcher->rx_running_status = 0;
-        dispatcher->rx_idx = 0;
-        dispatcher->rx_expected_len = 0;
+        rx->rx_running_status = 0;
+        rx->rx_idx = 0;
+        rx->rx_expected_len = 0;
         return;
     }
 
     /* Channel voice status byte (0x80..0xEF) */
     if (byte & 0x80u) {
-        dispatcher->rx_running_status = byte;
-        dispatcher->rx_idx = 0;
+        rx->rx_running_status = byte;
+        rx->rx_idx = 0;
         uint8_t type = byte & 0xF0u;
         if (type == 0xC0u || type == 0xD0u) {
-            dispatcher->rx_expected_len = 1;
+            rx->rx_expected_len = 1;
         } else {
-            dispatcher->rx_expected_len = 2;
+            rx->rx_expected_len = 2;
         }
         return;
     }
 
     /* Data bytes under running status */
-    if (dispatcher->rx_running_status && dispatcher->rx_idx < 2) {
-        dispatcher->rx_bytes[dispatcher->rx_idx++] = byte;
+    if (rx->rx_running_status && rx->rx_idx < 2) {
+        rx->rx_bytes[rx->rx_idx++] = byte;
 
-        if (dispatcher->rx_idx >= dispatcher->rx_expected_len) {
-            uint8_t type = dispatcher->rx_running_status & 0xF0u;
-            uint8_t ch = dispatcher->rx_running_status & 0x0Fu;
+        if (rx->rx_idx >= rx->rx_expected_len) {
+            uint8_t type = rx->rx_running_status & 0xF0u;
+            uint8_t ch = rx->rx_running_status & 0x0Fu;
 
             if (type == 0x90u) {
                 /* Note-On (velocity 0 is treated as Note-Off) */
                 if (dispatcher->host_note_cb) {
-                    dispatcher->host_note_cb(ch, dispatcher->rx_bytes[0], dispatcher->rx_bytes[1], dispatcher->host_cb_ctx);
+                    dispatcher->host_note_cb(ch, rx->rx_bytes[0], rx->rx_bytes[1], dispatcher->host_cb_ctx);
                 }
+            } else if (type == 0xB0u && dispatcher->host_cc_cb) {
+                dispatcher->host_cc_cb(ch, rx->rx_bytes[0], rx->rx_bytes[1], dispatcher->host_cb_ctx);
             } else if (type == 0x80u) {
                 /* Note-Off */
                 if (dispatcher->host_note_cb) {
-                    dispatcher->host_note_cb(ch, dispatcher->rx_bytes[0], 0, dispatcher->host_cb_ctx);
+                    dispatcher->host_note_cb(ch, rx->rx_bytes[0], 0, dispatcher->host_cb_ctx);
                 }
             }
 
-            dispatcher->rx_idx = 0; /* Ready for next data bytes under running status */
+            rx->rx_idx = 0; /* Ready for next data bytes under running status */
         }
     }
+}
+
+void smc_midi_rx_feed_byte(smc_midi_dispatcher_t *dispatcher, uint8_t byte) {
+    if (dispatcher) smc_midi_rx_stream(dispatcher, &dispatcher->rx, byte,
+                                      dispatcher->sysex_cb, dispatcher->host_cb_ctx);
 }
 
 void smc_midi_rx_feed_bytes(smc_midi_dispatcher_t *dispatcher, const uint8_t *data, size_t len) {

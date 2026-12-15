@@ -289,7 +289,7 @@ static void handle_set_rgb_cfg(smc_sysex_engine_t *engine, const uint8_t *payloa
     uint32_t hit  = smc_unpack_7bit_to_color(&payload[4]);
     uint8_t mode  = payload[8];
 
-    if (mode > SMC_LED_MODE_HOST) {
+    if (mode > SMC_LED_MODE_LOOPY_DARK) {
         send_ack(engine, SMC_CMD_SET_RGB_CFG, SMC_STATUS_ERR_PARAM);
         return;
     }
