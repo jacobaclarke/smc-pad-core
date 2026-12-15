@@ -38,3 +38,11 @@ The Loopy layer SHALL let a KNOB BANK hold plus a pad tap cycle that pad's hue w
 - **GIVEN** the gesture is not used
 - **WHEN** the user taps KNOB BANK alone or plays on the dedicated Skiff bank
 - **THEN** ordinary bank selection and performance controls continue to work, and clip feedback never overwrites the Skiff display.
+
+### Requirement: Recording overrides clip playback
+Bank A SHALL accept channel 16 CC36–51 (recording) and optionally CC70–85 (overdub), each ordered pad 1–16, with 127 for begin and 0 for finish. Render overdub amber before recording red before the normal play/content state. Clearing a slot clears all flags. The default Loopy playing policy is bright; dark-playing remains selectable.
+
+#### Scenario: Play while recording
+- **GIVEN** a red recording clip
+- **WHEN** its play binding turns on and Finish Initial Record marks it occupied
+- **THEN** it stays red until Finish Record; it then returns to its selected playing color without requiring another play event.

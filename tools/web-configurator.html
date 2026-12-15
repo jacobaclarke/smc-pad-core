@@ -445,6 +445,12 @@
         </div>
       </div>
 
+      <div class="card"><label for="ledMode">Pad LED mode</label>
+        <select id="ledMode" disabled onchange="setLedMode(this.value)">
+          <option value="0">Local</option><option value="1">Host</option>
+          <option value="2">Loopy Bank A – bright playing</option>
+          <option value="3">Loopy Bank A – dark playing</option>
+        </select><small>Save to Flash to keep mode and edited pad colors.</small></div>
       <!-- Device Actions -->
       <div class="card">
         <div class="card-title">
@@ -570,6 +576,9 @@
           document.getElementById("btnConnect").innerText = "Reconnect";
           logMsg("rx", `Paired with ${midiIn.name}`);
 
+          rgbBytes = null;
+          document.getElementById("ledMode").disabled = true;
+          sendSysEx([0xF0, 0x7D, 0x01, 0x30, 0xF7]);
           // Query Device Info, Calibration, and Scale Config
           sendSysEx([0xF0, 0x7D, 0x01, 0x01, 0xF7]);
           sendSysEx([0xF0, 0x7D, 0x01, 0x20, 0xF7]);
@@ -591,6 +600,11 @@
       midiOut.send(bytes);
       const hex = bytes.map(b => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
       logMsg("tx", hex);
+    }
+
+    let rgbBytes = null;
+    function setLedMode(mode) {
+      if (rgbBytes) sendSysEx([0xF0, 0x7D, 0x01, 0x31, ...rgbBytes, Number(mode), 0xF7]);
     }
 
     function handleMIDIMessage(e) {
@@ -658,7 +672,11 @@
           } else if (cmd === 0x32 && data.length >= 14) {
             // RGB Config Response
             const mode = data[12] & 0x7F;
-            logMsg("rx", `RGB Config loaded: Mode=${mode === 1 ? "HOST" : "LOCAL"}`);
+            rgbBytes = Array.from(data.slice(4, 12)); // keep existing idle/hit RGB values
+            const select = document.getElementById("ledMode");
+            select.disabled = false;
+            select.value = String(mode);
+            logMsg("rx", `RGB config: LED mode ${mode}`);
           } else if (cmd === 0x26) {
             // Scale Config Response
             config.scale.enabled = (data[4] !== 0);
@@ -670,6 +688,7 @@
             renderPads();
             logMsg("rx", `Scale loaded: ${config.scale.enabled ? "ON" : "OFF"}, Root: ${NOTE_NAMES[config.scale.root]}, Type: ${config.scale.type}`);
           } else if (cmd === 0x7E) {
+            if (data[4] === 0x31) sendSysEx([0xF0, 0x7D, 0x01, 0x30, 0xF7]);
             logMsg("rx", `Command ACK: Status ${data[5] === 0 ? "OK" : "Error " + data[5]}`);
           }
         }
